@@ -1,0 +1,151 @@
+# =========================================================
+# STIR Curve Model with Time-Varying Term Premium (FRED)
+# =========================================================
+
+import os
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import statsmodels.api as sm
+from statsmodels.tsa.statespace.sarimax import SARIMAX
+from fredapi import Fred
+import warnings
+warnings.filterwarnings("ignore", category=UserWarning)
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=RuntimeWarning)
+
+# -----------------------------
+# 0) Connect to FRED
+# -----------------------------
+# ⚠️ Replace with your 32-character lowercase FRED API key
+fred = Fred(api_key=os.getenv("FRED_KEY", "your_new_fred_key_here"))
+
+# -----------------------------
+# 1) Download constant-maturity Treasury yields
+# -----------------------------
+series_ids = {"1Y": "DGS1", "2Y": "DGS2", "5Y": "DGS5", "10Y": "DGS10"}
+df = pd.DataFrame({tenor: fred.get_series(code) for tenor, code in series_ids.items()})
+df = df.astype(float)
+df.index = pd.to_datetime(df.index)
+df = df.sort_index().asfreq("B")  # business-day frequency
+df = df.ffill().dropna()          # fill weekends/holidays and drop early NaNs
+
+# -----------------------------
+# 2) Policy-path OLS (5Y & 10Y vs 1Y, 2Y)
+# -----------------------------
+X = sm.add_constant(df[["1Y", "2Y"]])
+ols_5 = sm.OLS(df["5Y"], X).fit()
+ols_10 = sm.OLS(df["10Y"], X).fit()
+
+df["5Y_policy_fv"] = ols_5.predict(X)
+df["10Y_policy_fv"] = ols_10.predict(X)
+df["5Y_resid"] = df["5Y"] - df["5Y_policy_fv"]
+df["10Y_resid"] = df["10Y"] - df["10Y_policy_fv"]
+
+# -----------------------------
+# 3) Estimate time-varying Term Premium (AR(1) Kalman)
+# -----------------------------
+def kalman_tp(residual_series, label):
+    model = SARIMAX(
+        residual_series,
+        order=(1, 0, 0),
+        trend="n",
+        measurement_error=True,  # allows non-zero eps_t
+        enforce_stationarity=True,
+        enforce_invertibility=True,
+    )
+    res = model.fit(disp=False)
+    tp = pd.Series(res.smoothed_state[0], index=residual_series.index, name=f"{label}_TP")
+    tp_z = (tp - tp.rolling(252).mean()) / tp.rolling(252).std()
+    eps = residual_series - tp
+    return tp, tp_z, eps, res
+
+df["5Y_TP"], df["5Y_TP_z"], df["5Y_eps"], ar5 = kalman_tp(df["5Y_resid"], "5Y")
+df["10Y_TP"], df["10Y_TP_z"], df["10Y_eps"], ar10 = kalman_tp(df["10Y_resid"], "10Y")
+
+# -----------------------------
+# 4) Diagnostics
+# -----------------------------
+def r2(y, yhat):
+    y_bar = np.nanmean(y)
+    ss_res = np.nansum((y - yhat) ** 2)
+    ss_tot = np.nansum((y - y_bar) ** 2)
+    return 1 - ss_res / ss_tot
+
+R2_5, R2_10 = r2(df["5Y"], df["5Y_policy_fv"]), r2(df["10Y"], df["10Y_policy_fv"])
+phi_5, phi_10 = ar5.params.get("ar.L1", np.nan), ar10.params.get("ar.L1", np.nan)
+
+# -----------------------------
+# 5) Logging (today’s snapshot)
+# -----------------------------
+today = df.dropna().index[-1]
+print(f"\nDate: {today.date()}")
+print(f"Policy OLS R² — 5Y: {R2_5:.3f} | 10Y: {R2_10:.3f}")
+print(f"AR(1) φ — 5Y_TP: {phi_5:.3f} | 10Y_TP: {phi_10:.3f}")
+
+# --- compute all components (bps) ---
+res_5, res_10 = df.loc[today, "5Y_resid"] * 100, df.loc[today, "10Y_resid"] * 100
+tp_5, tp_10 = df.loc[today, "5Y_TP"] * 100, df.loc[today, "10Y_TP"] * 100
+eps_5, eps_10 = df.loc[today, "5Y_eps"] * 100, df.loc[today, "10Y_eps"] * 100
+tpz_5, tpz_10 = df.loc[today, "5Y_TP_z"], df.loc[today, "10Y_TP_z"]
+
+print("\nDecomposition (bps):")
+print(f"5Y residual = {res_5:+.2f} | TP = {tp_5:+.2f} | eps = {eps_5:+.2f}")
+print(f"10Y residual= {res_10:+.2f} | TP = {tp_10:+.2f} | eps = {eps_10:+.2f}")
+
+# --- policy & measurement mispricing rankings ---
+total_imbal = pd.Series({"5Y": abs(res_5), "10Y": abs(res_10)}).sort_values(ascending=False)
+meas_imbal = pd.Series({"5Y": abs(eps_5), "10Y": abs(eps_10)}).sort_values(ascending=False)
+print("\nPolicy mispricing (|residual|, bps): " +
+      ", ".join([f"{k}: {v:.2f}" for k, v in total_imbal.items()]))
+print("Measurement mispricing (|ε_t|, bps): " +
+      ", ".join([f"{k}: {v:.2f}" for k, v in meas_imbal.items()]))
+
+def flag_actionable(res_bps, tp_z, min_bps=5.0, min_z=2.0):
+    return (abs(res_bps) >= min_bps) or (abs(tp_z) >= min_z)
+
+flag_5, flag_10 = flag_actionable(res_5, tpz_5), flag_actionable(res_10, tpz_10)
+print(f"\nActionable? 5Y={flag_5}  10Y={flag_10}")
+
+# -----------------------------
+# 6) Plot: Actual vs Policy-Implied (ex-TP)
+# -----------------------------
+actual_curve = df.loc[today, ["1Y", "2Y", "5Y", "10Y"]]
+policy_curve = pd.Series({
+    "1Y": df.loc[today, "1Y"],
+    "2Y": df.loc[today, "2Y"],
+    "5Y": df.loc[today, "5Y_policy_fv"],
+    "10Y": df.loc[today, "10Y_policy_fv"],
+})
+plt.figure(figsize=(7, 4))
+plt.plot(actual_curve.index, actual_curve.values, "o-", label="Actual")
+plt.plot(policy_curve.index, policy_curve.values, "s--", label="Policy-implied (ex-TP)")
+plt.title(f"Curve vs Policy-Implied (ex-TP) — {today.date()}")
+plt.ylabel("Yield (%)")
+plt.xlabel("Maturity")
+plt.legend(); plt.grid(True); plt.tight_layout()
+plt.show(block=False); plt.pause(5); plt.close("all")
+
+# -----------------------------
+# 7) Plot: Term Premium (Levels + z-scores)
+# -----------------------------
+fig, ax = plt.subplots(2, 1, figsize=(9, 6), sharex=True)
+ax[0].plot(df.index, df["5Y_TP"] * 100, label="5Y TP (bps)")
+ax[0].plot(df.index, df["10Y_TP"] * 100, label="10Y TP (bps)")
+ax[0].axhline(0, lw=0.8, color="black")
+ax[0].set_title("Time-Varying Term Premium (Kalman AR(1))")
+ax[0].set_ylabel("bps"); ax[0].legend(); ax[0].grid(True)
+ax[1].plot(df.index, df["5Y_TP_z"], label="5Y TP z")
+ax[1].plot(df.index, df["10Y_TP_z"], label="10Y TP z")
+ax[1].axhline(0, lw=0.8, color="black")
+ax[1].axhline(2, lw=0.8, ls="--", color="red")
+ax[1].axhline(-2, lw=0.8, ls="--", color="red")
+ax[1].set_title("Term Premium z-scores (252d)")
+ax[1].set_ylabel("z"); ax[1].legend(); ax[1].grid(True)
+plt.tight_layout()
+plt.show(block=False); plt.pause(5); plt.close("all")
+
+# -----------------------------
+# 8) Optional: Save data
+# -----------------------------
+# df.to_csv("stir_term_premium_output.csv")
